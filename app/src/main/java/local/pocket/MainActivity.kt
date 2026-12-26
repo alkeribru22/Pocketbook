@@ -11,7 +11,7 @@ import android.util.AtomicFile
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
-import javax.crypto.SecretKey
+
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -22,8 +22,7 @@ class MainActivity : Activity() {
     private val labels = listOf("Name","Nickname","Phone","Email","Address","Birthday","Parents","Partner","Pets","Other details","Notes")
     private lateinit var body: LinearLayout
     private var folder = ""
-    private var key: SecretKey? = null
-    private var salt = byteArrayOf()
+    private var access: FolderKey? = null
     private var people = JSONObject()
     private var person = ""
     private var dialog: AlertDialog? = null
@@ -109,78 +108,129 @@ class MainActivity : Activity() {
         generation++
         dialog?.dismiss()
         dialog = null
-        key = null
+        access = null
         people = JSONObject()
         folder = ""
         person = ""
         screen("My folders","POCKETBOOK    /    OFFLINE")
         body.action("＋   New folder",green) { login("") }
         val folders = filesDir.listFiles().orEmpty().filter { it.isDirectory && File(it,"index").exists() }
-        body.label("LOCKED FOLDERS   ·   ${folders.size}",12,green)
+        body.label("FOLDERS   ·   ${folders.size}",12,green)
         folders.sortedBy { it.name }.forEach { dir ->
-            body.action("▣    ${dir.name}     ›") { login(dir.name) }
+            val mode = if(openFolder(dir)) "Open" else "Locked"
+            body.action("${dir.name}    ·    $mode    ›") { login(dir.name) }
         }
-        if(folders.isEmpty()) body.label("Create a password-protected folder to start adding people and documents.")
+        if(folders.isEmpty()) body.label("Create a folder with just a name. You can add a password later.")
         body.label("Folder names are visible. Keep passwords safe. There’s no recovery or cloud backup. Only store details you have permission to keep.",14)
     }
+    private fun openFolder(dir:File) = runCatching {
+        AtomicFile(File(dir,"index")).openRead().use {
+            val prefix = ByteArray(10)
+            java.io.DataInputStream(it).readFully(prefix)
+            FolderKey.isOpen(prefix)
+        }
+    }.getOrDefault(false)
+
     private fun login(id:String, after:(()->Unit)?=null) {
-        val fresh = id.isEmpty()
+        if(id.isEmpty()) {
+            val form = directory()
+            form.setPadding(dp(20),0,dp(20),0)
+            val name = form.field("Folder name")
+            form.label("Anyone using this app can open this folder. Choose Add password inside the folder to protect it.")
+            val box = AlertDialog.Builder(this).setTitle("New folder").setView(form)
+                .setNegativeButton("Cancel",null).setPositiveButton("Create",null).show()
+            dialog = box
+            box.getButton(-1).setOnClickListener {
+                val title = name.text.toString().trim()
+                if(title.length !in 1..60 || '/' in title || title.startsWith(".") || title.toByteArray().size>255) {
+                    name.error = "Use 1–60 characters without slashes or a leading dot."
+                } else if(file(title).exists()) {
+                    name.error = "That name is already in use."
+                } else if(!file(title).mkdir()) {
+                    name.error = "Couldn’t create folder. Check storage."
+                } else {
+                    folder = title
+                    access = FolderKey.create()
+                    box.dismiss()
+                    if(save(JSONObject())) listPeople() else {
+                        file(title).delete()
+                        home()
+                    }
+                }
+            }
+            return
+        }
+        if(openFolder(file(id))) {
+            try {
+                val (keys,raw) = FolderKey.read(AtomicFile(File(file(id),"index")).readFully(),"")
+                people = JSONObject(raw.toString(Charsets.UTF_8))
+                access = keys
+                folder = id
+            } catch(e:Exception) { message("Couldn’t read folder."); return }
+            if(after!=null) after() else listPeople()
+        } else passwordDialog(id,false,after)
+    }
+
+    private fun passwordDialog(id:String,setting:Boolean,after:(()->Unit)?=null) {
+        val current = access
         val form = directory()
         form.setPadding(dp(20),0,dp(20),0)
-        val name = if(fresh) form.field("Folder name") else null
-        val pass = form.field("Password")
+        val pass = form.field(if(setting) "New password · 8+ characters" else "Password")
         pass.inputType = 129
-        val confirm = if(fresh) form.field("Repeat password").apply { inputType=129 } else null
-        val box = AlertDialog.Builder(this).setTitle(if(fresh) "New folder" else id)
+        val confirm = if(setting) form.field("Repeat password").apply { inputType=129 } else null
+        if(setting) form.label("Keep your password safe. It cannot be recovered.")
+        val box = AlertDialog.Builder(this).setTitle(if(setting) "Protect folder" else id)
             .setView(ScrollView(this).apply { addView(form) }).setNegativeButton("Cancel",null)
-            .setPositiveButton(if(fresh) "Create" else "Unlock",null).show()
+            .setPositiveButton(if(setting) "Add password" else "Unlock",null).show()
         dialog = box
         box.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val button = box.getButton(-1)
         button.setOnClickListener {
-            val title = name?.text?.toString()?.trim() ?: id
             val password = pass.text.toString()
-            if(fresh && (title.length !in 1..60 || '/' in title || title.startsWith(".") || file(title).exists())) {
-                message("Choose a unique folder name without slashes.")
+            if(setting && (password.isBlank() || password.length<8)) {
+                pass.error = "Use at least 8 characters."
+                pass.requestFocus()
                 return@setOnClickListener
             }
-            if(fresh && (password.length<8 || password!=confirm?.text.toString())) {
-                message("Enter matching passwords of at least 8 characters.")
+            if(setting && password!=confirm!!.text.toString()) {
+                confirm.error = "Passwords don’t match."
+                confirm.requestFocus()
                 return@setOnClickListener
             }
             button.isEnabled = false
             button.text = "Working…"
             val token = generation
+            val records = people
             thread {
                 val result = runCatching {
-                    val bytes = if(fresh) Vault.salt() else AtomicFile(File(file(title),"index")).readFully()
-                    val s = bytes.copyOf(16)
-                    val k = Vault.derive(password,s)
-                    val data = if(fresh) JSONObject() else JSONObject(String(Vault.open(k,bytes.copyOfRange(16,bytes.size)),Charsets.UTF_8))
-                    Triple(s,k,data)
+                    if(setting) current!!.protect(password) to records
+                    else {
+                        val (keys,raw) = FolderKey.read(AtomicFile(File(file(id),"index")).readFully(),password)
+                        keys to JSONObject(raw.toString(Charsets.UTF_8))
+                    }
                 }
                 runOnUiThread {
                     if(token != generation || !box.isShowing) return@runOnUiThread
+                    button.text = "Retry"
+                    button.isEnabled = true
                     if(result.isFailure) {
-                        message("Incorrect password or unreadable folder.")
-                        button.text = "Retry"
-                        button.isEnabled = true
+                        pass.error = if(setting) "Couldn’t protect folder." else "Incorrect password or unreadable folder."
+                        pass.requestFocus()
                     } else {
-                        val (s,k,data) = result.getOrThrow()
-                        folder = title
-                        salt = s
-                        key = k
+                        val (keys,data) = result.getOrThrow()
+                        if(setting && !save(data,keys)) return@runOnUiThread
+                        folder = id
+                        access = keys
                         people = data
                         box.dismiss()
-                        if(fresh && (!file(title).mkdir() || !save(data))) home()
-                        else if(after!=null) after() else listPeople()
+                        if(after!=null) after() else listPeople()
                     }
                 }
             }
         }
     }
-    private fun save(data:JSONObject):Boolean = try {
-        val bytes = salt + Vault.seal(key!!, data.toString().toByteArray())
+    private fun save(data:JSONObject,keys:FolderKey=access!!):Boolean = try {
+        val bytes = keys.encode(data.toString().toByteArray())
         val f = AtomicFile(File(file(folder),"index"))
         val stream = f.startWrite()
         try { stream.write(bytes); f.finishWrite(stream) }
@@ -192,7 +242,9 @@ class MainActivity : Activity() {
     private fun listPeople() {
         person = ""
         screen(folder,"PEOPLE    /    ${people.length()}")
-        body.action("‹   Lock & close",mint) { home() }
+        val open = access!!.unlockedByDefault
+        body.action(if(open) "‹   My folders" else "‹   Lock & close",mint) { home() }
+        if(open) body.action("Add password",mint) { passwordDialog(folder,true) }
         body.action("＋   Add person",green) { edit(uid()) }
         val search = body.field("Search names or notes")
         val rows = directory()
@@ -220,7 +272,7 @@ class MainActivity : Activity() {
         val p = people.optJSONObject(id) ?: JSONObject()
         val docs = p.optJSONObject("files") ?: JSONObject()
         screen(p.optString("Name","New person"),folder)
-        body.label("Save before leaving. Closing the app locks this folder and discards unsaved edits.",14)
+        body.label("Save before leaving. Closing the app discards unsaved edits.",14)
         val fields = mutableMapOf<String,EditText>()
         fun commit():Boolean {
             if(fields.getValue("Name").text.isBlank()) {
@@ -236,7 +288,7 @@ class MainActivity : Activity() {
         labels.forEach { fields[it] = body.field(it,p.optString(it),it in listOf("Notes","Other details","Address")) }
         body.action("Save person",green) { done() }
         body.label("Documents",23)
-        body.label("Choosing a file saves this profile. Unlock again to finish. Exported copies are unencrypted.",14)
+        body.label("Choosing a file saves this profile. Protected folders require unlocking again. Exported copies are unencrypted.",14)
         body.action("＋   Attach document  ·  up to 8 MB",mint) {
             if(commit()) {
                 pending = Triple(folder,id,"")
@@ -286,7 +338,7 @@ class MainActivity : Activity() {
         if(result!=RESULT_OK) return
         home()
         login(title) {
-            val k = key!!
+            val k = access!!.key
             val token = generation
             val dir = file(title)
             val next = uid()

@@ -25,3 +25,39 @@ object Vault {
         return cipher.doFinal(bytes, 12, bytes.size - 12)
     }
 }
+
+// Legacy folders begin with a 16-byte salt. New folders keep a random
+// content key so adding a password never requires rewriting attachments.
+class FolderKey(val header: ByteArray, val key: SecretKey) {
+    val unlockedByDefault get() = isOpen(header)
+    fun protect(password:String):FolderKey {
+        require(password.isNotBlank())
+        val salt = Vault.salt()
+        return FolderKey(lockedMarker + salt + Vault.seal(Vault.derive(password,salt),key.encoded),key)
+    }
+    fun encode(data:ByteArray) = header + Vault.seal(key,data)
+
+    companion object {
+        private val openMarker = "PBK11-OPEN".toByteArray()
+        private val lockedMarker = "PBK11-LOCK".toByteArray()
+        fun isOpen(bytes:ByteArray) = bytes.copyOf(openMarker.size).contentEquals(openMarker)
+        fun create():FolderKey {
+            val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            return FolderKey(openMarker + raw,SecretKeySpec(raw,"AES"))
+        }
+        fun read(bytes:ByteArray,password:String):Pair<FolderKey,ByteArray> {
+            val offset = openMarker.size
+            val folder = when {
+                isOpen(bytes) -> FolderKey(bytes.copyOf(offset+32),SecretKeySpec(bytes,offset,32,"AES"))
+                bytes.copyOf(offset).contentEquals(lockedMarker) -> {
+                    val end = offset+16+60
+                    val wrapping = Vault.derive(password,bytes.copyOfRange(offset,offset+16))
+                    val raw = Vault.open(wrapping,bytes.copyOfRange(offset+16,end))
+                    FolderKey(bytes.copyOf(end),SecretKeySpec(raw,"AES"))
+                }
+                else -> FolderKey(bytes.copyOf(16),Vault.derive(password,bytes.copyOf(16)))
+            }
+            return folder to Vault.open(folder.key,bytes.copyOfRange(folder.header.size,bytes.size))
+        }
+    }
+}
