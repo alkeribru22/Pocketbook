@@ -2,7 +2,7 @@
 
 Pocketbook is an offline Android notebook for keeping contact details, notes and documents together. Create a folder for family, for example, and open a profile to find a birthday, a pet’s name or a document someone shared with you.
 
-**[Download Pocketbook for Android (APK)](https://github.com/alkeribru22/Pocketbook/releases/download/v1.0/Pocketbook.apk)** · Android 8.0 or newer · Test build
+**[Download Pocketbook for Android (APK)](https://raw.githubusercontent.com/alkeribru22/Pocketbook/v1.0/downloads/Pocketbook.apk)** · Android 8.0 or newer · Test build
 
 Open the APK on your phone to install it. This build has not been tested on an Android device or emulator. Try sample data first.
 
