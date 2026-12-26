@@ -19,7 +19,7 @@ class MainActivity : Activity() {
     private val paper = Color.rgb(248,247,241)
     private val mint = Color.rgb(222,238,227)
     private val ink = Color.rgb(28,48,43)
-    private val labels = listOf("Name","Nickname","Phone","Email","Address","Birthday","Parents","Partner","Pets","Other details","Notes")
+    private lateinit var root: LinearLayout
     private lateinit var body: LinearLayout
     private var folder = ""
     private var access: FolderKey? = null
@@ -79,11 +79,14 @@ class MainActivity : Activity() {
         scroll.setBackgroundColor(paper)
         scroll.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         scroll.addView(body)
-        scroll.setOnApplyWindowInsetsListener { v,i ->
+        root = directory()
+        root.setBackgroundColor(paper)
+        root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+        root.setOnApplyWindowInsetsListener { v,i ->
             v.setPadding(i.systemWindowInsetLeft,i.systemWindowInsetTop,i.systemWindowInsetRight,i.systemWindowInsetBottom)
             i
         }
-        setContentView(scroll)
+        setContentView(root)
         body.label(section,12,green)
         body.label(title,30)
     }
@@ -99,7 +102,10 @@ class MainActivity : Activity() {
     }
     override fun onBackPressed() {
         when {
-            person.isNotEmpty() -> listPeople()
+            person.isNotEmpty() -> {
+                dialog = AlertDialog.Builder(this).setTitle("Leave without saving changes?")
+                    .setNegativeButton("Keep editing",null).setPositiveButton("Leave") { _,_ -> listPeople() }.show()
+            }
             folder.isNotEmpty() -> home()
             else -> finish()
         }
@@ -253,7 +259,7 @@ class MainActivity : Activity() {
             rows.removeAllViews()
             people.keys().asSequence().sortedBy { people.getJSONObject(it).getString("Name").lowercase() }.forEach { id ->
                 val p = people.getJSONObject(id)
-                if(labels.any { p.optString(it).contains(q,true) }) {
+                if(Profile.matches(p,q)) {
                     val nick = p.optString("Nickname")
                     rows.action(p.getString("Name") + if(nick.isBlank()) "" else "   ·   $nick") { edit(id) }
                 }
@@ -272,21 +278,141 @@ class MainActivity : Activity() {
         val p = people.optJSONObject(id) ?: JSONObject()
         val docs = p.optJSONObject("files") ?: JSONObject()
         screen(p.optString("Name","New person"),folder)
-        body.label("Save before leaving. Closing the app discards unsaved edits.",14)
         val fields = mutableMapOf<String,EditText>()
+        val extra = mutableListOf<Pair<EditText,EditText>>()
         fun commit():Boolean {
-            if(fields.getValue("Name").text.isBlank()) {
+            val name = fields.getValue("Name")
+            if(name.text.isBlank()) {
+                name.error = "Enter a name to save this profile."
+                name.requestFocus()
                 message("Enter a name first.")
                 return false
             }
-            val record = JSONObject().put("files",docs)
-            fields.forEach { (label,input) -> record.put(label,input.text.toString().trim()) }
+            for((label,value) in extra) {
+                if(label.text.isBlank() && value.text.isNotBlank()) {
+                    label.error = "Enter a field label."
+                    label.requestFocus()
+                    return false
+                }
+            }
+            val record = Profile.record(p,fields.mapValues { it.value.text.toString() },
+                extra.map { it.first.text.toString() to it.second.text.toString() })
             return save(JSONObject(people.toString()).put(id,record))
         }
-        fun done() { if(commit()) listPeople() }
-        body.action("Save person",green) { done() }
-        labels.forEach { fields[it] = body.field(it,p.optString(it),it in listOf("Notes","Other details","Address")) }
-        body.action("Save person",green) { done() }
+        fun finishProfile(another:Boolean) {
+            if(commit()) {
+                message("Saved " + fields.getValue("Name").text.toString().trim())
+                if(another) edit(uid()) else listPeople()
+            }
+        }
+        val actions = LinearLayout(this).apply {
+            setPadding(dp(12),dp(6),dp(12),dp(6))
+            setBackgroundColor(Color.WHITE)
+            elevation = dp(6).toFloat()
+        }
+        fun choice(text:String,primary:Boolean,run:()->Unit) {
+            val button = Button(this).apply {
+                this.text = text
+                isAllCaps = false
+                textSize = 15f
+                setTextColor(if(primary) Color.WHITE else green)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(if(primary) green else mint)
+                }
+                setOnClickListener { run() }
+            }
+            actions.addView(button,LinearLayout.LayoutParams(0,-2,if(primary) 1f else 1.65f).apply {
+                setMargins(dp(4),dp(3),dp(4),dp(3))
+            })
+        }
+        choice("Save",true) { finishProfile(false) }
+        choice("Save & add next",false) { finishProfile(true) }
+        root.addView(actions)
+        fun addField(group:LinearLayout,label:String) {
+            val input = group.field(if(label=="Name") "Name  *" else label,p.optString(label),
+                label in listOf("Notes","Other details","Address","Work address","How we met"))
+            if(label.contains("phone",true)) input.inputType = android.text.InputType.TYPE_CLASS_PHONE
+            if(label.contains("email",true)) input.inputType = 33
+            fields[label] = input
+        }
+        addField(body,"Name")
+        val photo = File(file(folder),"$id.jpg")
+        if(photo.exists()) {
+            val bitmap = runCatching {
+                val bytes = Vault.open(access!!.key,photo.readBytes())
+                BitmapFactory.decodeByteArray(bytes,0,bytes.size)
+            }.getOrNull()
+            if(bitmap!=null) body.place(ImageView(this).apply {
+                setImageBitmap(bitmap)
+                adjustViewBounds = true
+                maxHeight = dp(180)
+                contentDescription = "Profile photo"
+            })
+            body.action("Remove photo") {
+                confirm("Remove this photo?") {
+                    if(commit()) {
+                        if(!photo.delete()) message("Couldn’t remove photo.")
+                        edit(id)
+                    }
+                }
+            }
+        }
+        body.action(if(photo.exists()) "Change profile photo" else "＋   Add profile photo",mint) {
+            dialog = AlertDialog.Builder(this).setTitle("Save profile and add photo")
+                .setItems(arrayOf("Take photo","Choose from gallery")) { _,which ->
+                    if(commit()) {
+                        val camera = which==0
+                        val intent = if(camera) Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                        else Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                            .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_LOCAL_ONLY,true)
+                        pending = Triple(folder,id,"")
+                        try { startActivityForResult(intent,if(camera) 3 else 4) }
+                        catch(e:Exception) {
+                            pending = null
+                            message("Couldn’t open camera or gallery. Profile saved.")
+                        }
+                    }
+                }.show()
+        }
+        Profile.sections.getValue("Basics").drop(1).forEach { addField(body,it) }
+        body.label("More details",23)
+        body.label("Open any section to add details. Only the name is required.",14)
+        Profile.sections.forEach { (title,labels) ->
+            if(title!="Basics") {
+                val group = directory()
+                group.visibility = View.GONE
+                val count = labels.count { p.optString(it).isNotBlank() }
+                val caption = title + if(count>0) "  ·  $count" else ""
+                lateinit var toggle:Button
+                body.action("＋   $caption",mint) {
+                    val expand = group.visibility != View.VISIBLE
+                    if(expand && group.childCount==0) labels.forEach { addField(group,it) }
+                    group.visibility = if(expand) View.VISIBLE else View.GONE
+                    toggle.text = (if(expand) "−   " else "＋   ") + caption
+                }
+                toggle = body.getChildAt(body.childCount-1) as Button
+                body.place(group)
+            }
+        }
+        body.label("Custom fields",23)
+        val custom = directory()
+        body.place(custom)
+        fun addExtra(label:String,value:String) {
+            val row = directory()
+            val pair = row.field("Field label",label) to row.field("Value",value,true)
+            extra.add(pair)
+            row.action("Remove field",mint) { extra.remove(pair); custom.removeView(row) }
+            custom.place(row)
+            if(label.isEmpty()) pair.first.requestFocus()
+        }
+        p.optJSONArray("custom")?.let { items ->
+            for(i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                addExtra(item.optString("label"),item.optString("value"))
+            }
+        }
+        body.action("＋   Add custom field",mint) { addExtra("","") }
         body.label("Documents",23)
         body.label("Choosing a file saves this profile. Protected folders require unlocking again. Exported copies are unencrypted.",14)
         body.action("＋   Attach document  ·  up to 8 MB",mint) {
@@ -319,6 +445,7 @@ class MainActivity : Activity() {
                 val data = JSONObject(people.toString())
                 data.remove(id)
                 if(save(data)) {
+                    photo.delete()
                     docs.keys().forEach { File(file(folder),it).delete() }
                     listPeople()
                 }
@@ -334,8 +461,15 @@ class MainActivity : Activity() {
         super.onActivityResult(request,result,intent)
         val (title,id,doc) = pending ?: return
         pending = null
+        if(result!=RESULT_OK || request>=3) {
+            home()
+            login(title) {
+                if(result!=RESULT_OK) edit(id)
+                else importPhoto(id,intent,request==3)
+            }
+            return
+        }
         val uri = intent?.data ?: return
-        if(result!=RESULT_OK) return
         home()
         login(title) {
             val k = access!!.key
@@ -381,5 +515,55 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+    private fun importPhoto(id:String,intent:Intent?,camera:Boolean) {
+        val token = generation
+        val k = access!!.key
+        val destination = AtomicFile(File(file(folder),"$id.jpg"))
+        screen("Preparing photo…","PROFILE")
+        thread {
+            val photo = runCatching {
+                val bitmap = if(camera) intent?.extras?.get("data") as? Bitmap
+                    else galleryBitmap(requireNotNull(intent?.data))
+                requireNotNull(bitmap)
+                val size = minOf(bitmap.width,bitmap.height)
+                val crop = Bitmap.createBitmap(bitmap,(bitmap.width-size)/2,(bitmap.height-size)/2,size,size)
+                val side = minOf(512,size)
+                val output = java.io.ByteArrayOutputStream()
+                check(Bitmap.createScaledBitmap(crop,side,side,true).compress(Bitmap.CompressFormat.JPEG,88,output))
+                Vault.seal(k,output.toByteArray())
+            }
+            runOnUiThread {
+                if(token!=generation) return@runOnUiThread
+                runCatching {
+                    val bytes = photo.getOrThrow()
+                    val stream = destination.startWrite()
+                    try { stream.write(bytes); destination.finishWrite(stream) }
+                    catch(e:Exception) { destination.failWrite(stream); throw e }
+                }.onFailure { message("Photo unavailable. Try another image.") }
+                edit(id)
+            }
+        }
+    }
+    private fun galleryBitmap(uri:android.net.Uri):Bitmap {
+        fun stream() = requireNotNull(contentResolver.openInputStream(uri))
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        stream().use { BitmapFactory.decodeStream(it,null,options) }
+        require(options.outWidth>0 && options.outHeight>0)
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while(maxOf(options.outWidth,options.outHeight)/options.inSampleSize>1600) options.inSampleSize *= 2
+        val image = stream().use { requireNotNull(BitmapFactory.decodeStream(it,null,options)) }
+        val orientation = runCatching {
+            stream().use { android.media.ExifInterface(it).getAttributeInt("Orientation",1) }
+        }.getOrDefault(1)
+        val matrix = Matrix()
+        when(orientation) {
+            3,4 -> matrix.setRotate(180f)
+            5,6 -> matrix.setRotate(90f)
+            7,8 -> matrix.setRotate(-90f)
+        }
+        if(orientation in listOf(2,4,5,7)) matrix.postScale(-1f,1f)
+        return Bitmap.createBitmap(image,0,0,image.width,image.height,matrix,true)
     }
 }
